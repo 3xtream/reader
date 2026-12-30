@@ -386,7 +386,8 @@ async function getWorker(lang){
 async function ocr(all){
   if(!pdf||inShelf())return;
   if(busy){if(all&&!aiRunning){cancelOcr=true;note('Berhenti setelah halaman ini selesai…')}return}
-  if(!all)stopRead();
+  if(all&&!confirm('Semua halaman akan dipindai ulang dari halaman 1. Teks, hasil OCR, dan perbaikan AI yang lama akan ditimpa. Lanjutkan?'))return;
+  stopRead();
   busy=true;cancelOcr=false;
   const doc=pdf,g=gen,store_=cache,id=key.slice(4),lang=$('lang').value;
   const list=all?Array.from({length:doc.numPages},(_,i)=>i+1):[tp||page];
@@ -396,8 +397,6 @@ async function ocr(all){
     lock=await navigator.wakeLock?.request('screen').catch(()=>null);
     for(const n of list){
       if(cancelOcr||g!==gen)break;
-      // lewati halaman yang sudah punya teks
-      if(all&&(await getData(n)).sents.length)continue;
       progressLabel=`OCR halaman ${n} dari ${doc.numPages}…`;
       note(progressLabel,false,0);
       const w=await getWorker(lang);
@@ -409,6 +408,7 @@ async function ocr(all){
       const items=data.words.filter(x=>x.text.trim()).map(({text,bbox:b})=>({
         str:text,x:b.x0/c.width,y:b.y0/c.height,w:(b.x1-b.x0)/c.width,h:(b.y1-b.y0)/c.height}));
       c.width=c.height=0;
+      if(!items.length)continue;
       store_[n]={...analyse(items),ocr:true};done++;
       await tx('ocr','readwrite',t=>{const o=t.objectStore('ocr');o.put(items,id+':'+n);o.delete(id+':'+n+':fix')}).catch(()=>unsaved=true);
       if(g===gen&&tp===n)await loadText(n);
