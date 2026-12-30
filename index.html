@@ -10,6 +10,7 @@
 <title>Lembar, pembaca PDF</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" crossorigin="anonymous"></script>
 <style>
 :root{--bg:#d9dedb;--bar:#14524a;--ink:#1d2523;--panel:#fff;--hl:rgba(255,196,0,.42);--f:none}
 body[data-theme=sepia]{--bg:#d8c8a8;--bar:#6b4a2b;--ink:#43331f;--panel:#f3e7cd;--f:sepia(.45)}
@@ -53,7 +54,7 @@ body.drag #view{outline:4px dashed #ffc400;outline-offset:-6px}
 .card progress{width:100%}
 .card div{display:flex;gap:4px}
 .card select{flex:1;min-width:0}
-body.shelfmode footer,body.shelfmode aside,body.shelfmode #pages,body.shelfmode :is(#mode,#zo,#fit,#zi,#lang,#scan,#scanAll,#saveTxt,#toggle){display:none}
+body.shelfmode footer,body.shelfmode aside,body.shelfmode #pages,body.shelfmode :is(#mode,#zo,#fit,#zi,#lang,#scan,#scanAll,#saveTxt,#savePdf,#full,#toggle){display:none}
 body:not(.shelfmode) #shelf{display:none}
 #dropHint{text-align:center;padding:36px 16px;border:2px dashed currentColor;border-radius:12px;margin-top:20px}
 @media(max-width:700px){aside{position:absolute;inset:45% 0 0 0;width:auto;box-shadow:0 -3px 12px #0006}}
@@ -65,6 +66,10 @@ footer.bar{padding-bottom:calc(6px + env(safe-area-inset-bottom,0px))}
   .bar{font-size:13px;gap:4px}
   .bar button,.bar select,.bar input[type=number]{padding:8px}
 }
+#exitFull{display:none;position:fixed;z-index:20;right:10px;top:calc(10px + env(safe-area-inset-top,0px));background:#000a}
+body.full header,body.full footer,body.full aside{display:none}
+body.full #view{padding:0}
+body.full #exitFull{display:block}
 </style>
 </head>
 <body data-theme="light" class="shelfmode">
@@ -74,10 +79,11 @@ footer.bar{padding-bottom:calc(6px + env(safe-area-inset-bottom,0px))}
   <span><button id="zo" title="Perkecil">−</button> <button id="fit">Pas lebar</button> <button id="zi" title="Perbesar">+</button></span>
   <select id="theme" aria-label="Tema"><option value="light">Terang</option><option value="sepia">Sepia</option><option value="dark">Gelap</option></select>
   <select id="lang" aria-label="Bahasa OCR"><option value="ind">OCR: Indonesia</option><option value="eng">OCR: Inggris</option><option value="ind+eng">OCR: keduanya</option></select>
-  <button id="scan">OCR halaman ini</button><button id="scanAll">OCR semua</button><button id="saveTxt">Simpan teks</button>
+  <button id="scan">OCR halaman ini</button><button id="scanAll">OCR semua</button><button id="saveTxt">Simpan teks</button><button id="savePdf">Simpan PDF</button><button id="full">Layar penuh</button>
   <button id="toggle">Panel teks</button>
 </header>
 <div id="note" hidden><span id="msg"></span> <progress id="prog" max="1" hidden></progress> <button id="noteBtn">Pindai OCR</button></div>
+<button id="exitFull" aria-label="Keluar dari layar penuh">✕</button>
 <main>
   <div id="view">
     <section id="shelf">
@@ -306,7 +312,7 @@ async function getData(n){
   if(cache[n])return cache[n];
   const store_=cache,ocrKey=key.slice(4)+':'+n;
   const saved=await tx('ocr','readonly',t=>t.objectStore('ocr').get(ocrKey)).catch(()=>null);
-  if(saved)return store_[n]=analyse(saved);
+  if(saved)return store_[n]={...analyse(saved),ocr:true};
   const p=await pdf.getPage(n),vp=p.getViewport({scale:1});
   const content=await p.getTextContent();
   const items=content.items.filter(i=>i.str&&i.str.trim()).map(i=>{
@@ -392,7 +398,7 @@ async function ocr(all){
       const items=data.words.filter(x=>x.text.trim()).map(({text,bbox:b})=>({
         str:text,x:b.x0/c.width,y:b.y0/c.height,w:(b.x1-b.x0)/c.width,h:(b.y1-b.y0)/c.height}));
       c.width=c.height=0;
-      store_[n]=analyse(items);done++;
+      store_[n]={...analyse(items),ocr:true};done++;
       await tx('ocr','readwrite',t=>{t.objectStore('ocr').put(items,id+':'+n)}).catch(()=>unsaved=true);
       if(g===gen&&tp===n)await loadText(n);
     }
@@ -414,6 +420,58 @@ async function saveText(){
   a.download=key.slice(4).replace(/(\.pdf)?:\d+$/i,'')+'.txt';
   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
 }
+
+/* PDF yang bisa dicari: halaman asli ditambah teks transparan hasil OCR */
+let saving=false;
+async function savePdf(){
+  if(!pdf||saving)return;
+  if(busy)return note('Tunggu OCR selesai, atau hentikan dulu.');
+  saving=true;
+  const doc=pdf,g=gen,id=key.slice(4);
+  try{
+    note('Menyusun PDF…',false,0);
+    const out=await PDFLib.PDFDocument.load(await doc.getData());
+    const font=await out.embedFont(PDFLib.StandardFonts.Helvetica);
+    let count=0;
+    for(let n=1;n<=doc.numPages;n++){
+      if(g!==gen)return;
+      const data=await getData(n);
+      if(!data.ocr||!data.items.length)continue;
+      const vp=(await doc.getPage(n)).getViewport({scale:1}),target=out.getPage(n-1);
+      for(const it of data.items){
+        const str=it.str.normalize('NFKC').replace(/[^\x20-\x7E\xA0-\xFF‘’“”–—•…€]/g,'');
+        if(!str)continue;
+        const size=Math.max(1,it.w*vp.width/font.widthOfTextAtSize(str,1));
+        const[x,y]=vp.convertToPdfPoint(it.x*vp.width,(it.y+it.h*.8)*vp.height);
+        target.drawText(str+' ',{x,y,size,font,opacity:0,rotate:PDFLib.degrees(vp.rotation)});
+      }
+      count++;
+      note(`Menyusun PDF… halaman ${n} dari ${doc.numPages}`,false,n/doc.numPages);
+    }
+    if(!count)return note('Belum ada hasil OCR. Jalankan OCR semua terlebih dahulu.');
+    download(new Blob([await out.save()],{type:'application/pdf'}),id.replace(/(\.pdf)?:\d+$/i,'')+' (bisa dicari).pdf');
+    note(`PDF dibuat, ${count} halaman diberi lapisan teks.`);
+  }catch(e){note(/encrypt/i.test(e.message)?'PDF ini terenkripsi, sehingga tidak bisa disimpan ulang.':'PDF gagal dibuat. File mungkin terlalu besar untuk memori perangkat ini.')}
+  finally{saving=false}
+}
+function download(blob,name){
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+}
+
+/* Layar penuh (iPhone tanpa Fullscreen API tetap menyembunyikan bilah) */
+function setFull(on){
+  document.body.classList.toggle('full',on);
+  const el=document.documentElement;
+  if(on)el.requestFullscreen?.().catch(()=>{});
+  else if(document.fullscreenElement)document.exitFullscreen();
+  setTimeout(()=>{if(fitted)refit()},300);
+}
+document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement&&document.body.classList.contains('full'))setFull(false)});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&document.body.classList.contains('full'))setFull(false)});
+$('full').onclick=()=>setFull(true);
+$('exitFull').onclick=()=>setFull(false);
+$('savePdf').onclick=savePdf;
 
 /* Read Aloud */
 function voices(){
