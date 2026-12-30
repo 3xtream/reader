@@ -53,7 +53,7 @@ body.drag #view{outline:4px dashed #ffc400;outline-offset:-6px}
 .card progress{width:100%}
 .card div{display:flex;gap:4px}
 .card select{flex:1;min-width:0}
-body.shelfmode footer,body.shelfmode aside,body.shelfmode #pages,body.shelfmode :is(#mode,#zo,#fit,#zi,#lang,#scan,#toggle){display:none}
+body.shelfmode footer,body.shelfmode aside,body.shelfmode #pages,body.shelfmode :is(#mode,#zo,#fit,#zi,#lang,#scan,#scanAll,#saveTxt,#toggle){display:none}
 body:not(.shelfmode) #shelf{display:none}
 #dropHint{text-align:center;padding:36px 16px;border:2px dashed currentColor;border-radius:12px;margin-top:20px}
 @media(max-width:700px){aside{position:absolute;inset:45% 0 0 0;width:auto;box-shadow:0 -3px 12px #0006}}
@@ -74,7 +74,7 @@ footer.bar{padding-bottom:calc(6px + env(safe-area-inset-bottom,0px))}
   <span><button id="zo" title="Perkecil">−</button> <button id="fit">Pas lebar</button> <button id="zi" title="Perbesar">+</button></span>
   <select id="theme" aria-label="Tema"><option value="light">Terang</option><option value="sepia">Sepia</option><option value="dark">Gelap</option></select>
   <select id="lang" aria-label="Bahasa OCR"><option value="ind">OCR: Indonesia</option><option value="eng">OCR: Inggris</option><option value="ind+eng">OCR: keduanya</option></select>
-  <button id="scan">Pindai OCR</button>
+  <button id="scan">OCR halaman ini</button><button id="scanAll">OCR semua</button><button id="saveTxt">Simpan teks</button>
   <button id="toggle">Panel teks</button>
 </header>
 <div id="note" hidden><span id="msg"></span> <progress id="prog" max="1" hidden></progress> <button id="noteBtn">Pindai OCR</button></div>
@@ -189,8 +189,13 @@ const nav=n=>{stopRead();goTo(n)};
 const STATUS={want:'Ingin dibaca',reading:'Sedang dibaca',done:'Selesai'};
 let dbp;
 function db(){return dbp||=new Promise((ok,no)=>{
-  const r=indexedDB.open('lembar',1);
-  r.onupgradeneeded=()=>{r.result.createObjectStore('books',{keyPath:'id'});r.result.createObjectStore('files')};
+  const r=indexedDB.open('lembar',2);
+  r.onupgradeneeded=()=>{
+    const d=r.result,has=n=>d.objectStoreNames.contains(n);
+    if(!has('books'))d.createObjectStore('books',{keyPath:'id'});
+    if(!has('files'))d.createObjectStore('files');
+    if(!has('ocr'))d.createObjectStore('ocr');
+  };
   r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);
 })}
 async function tx(names,mode,fn){
@@ -250,7 +255,8 @@ async function renderShelf(){
     const del=el('button',{textContent:'✕',title:'Hapus dari rak'});
     del.onclick=async()=>{
       if(!confirm('Hapus "'+b.name+'" dari rak? File asli di perangkat tidak ikut terhapus.'))return;
-      await tx(['books','files'],'readwrite',t=>{t.objectStore('books').delete(b.id);t.objectStore('files').delete(b.id)});
+      await tx(['books','files','ocr'],'readwrite',t=>{t.objectStore('books').delete(b.id);t.objectStore('files').delete(b.id);
+        t.objectStore('ocr').delete(IDBKeyRange.bound(b.id+':',b.id+':\uffff'))});
       renderShelf();
     };
     const row=el('div',{});row.append(sel,del);
@@ -298,7 +304,10 @@ function analyse(items){
 }
 async function getData(n){
   if(cache[n])return cache[n];
-  const store_=cache,p=await pdf.getPage(n),vp=p.getViewport({scale:1});
+  const store_=cache,ocrKey=key.slice(4)+':'+n;
+  const saved=await tx('ocr','readonly',t=>t.objectStore('ocr').get(ocrKey)).catch(()=>null);
+  if(saved)return store_[n]=analyse(saved);
+  const p=await pdf.getPage(n),vp=p.getViewport({scale:1});
   const content=await p.getTextContent();
   const items=content.items.filter(i=>i.str&&i.str.trim()).map(i=>{
     const t=pdfjsLib.Util.transform(vp.transform,i.transform),h=Math.hypot(t[2],t[3]);
@@ -347,33 +356,63 @@ function mark(scroll){
   }
 }
 
-/* OCR */
-async function ocr(){
-  if(!pdf||busy||inShelf())return;
-  stopRead();busy=true;
-  const n=tp||page,g=gen,lang=$('lang').value;
+/* OCR: hasil tiap halaman langsung disimpan, jadi bisa dilanjutkan kapan saja */
+let cancelOcr=false,progressLabel='';
+async function getWorker(lang){
+  if(worker&&workerLang===lang)return worker;
+  await worker?.terminate();worker=null;
+  worker=await Tesseract.createWorker(lang,1,{logger:m=>{
+    if(m.status==='recognizing text')note(progressLabel+' '+Math.round(m.progress*100)+'%',false,m.progress);
+  }});
+  workerLang=lang;return worker;
+}
+async function ocr(all){
+  if(!pdf||inShelf())return;
+  if(busy){if(all){cancelOcr=true;note('Berhenti setelah halaman ini selesai…')}return}
+  if(!all)stopRead();
+  busy=true;cancelOcr=false;
+  const doc=pdf,g=gen,store_=cache,id=key.slice(4),lang=$('lang').value;
+  const list=all?Array.from({length:doc.numPages},(_,i)=>i+1):[tp||page];
+  let done=0,unsaved=false,lock=null;
+  if(all)$('scanAll').textContent='Hentikan OCR';
   try{
-    note('Menyiapkan OCR (pertama kali perlu mengunduh data bahasa)…',false,0);
-    if(!worker||workerLang!==lang){
-      await worker?.terminate();worker=null;
-      worker=await Tesseract.createWorker(lang,1,{logger:m=>{
-        if(m.status==='recognizing text')note('Mengenali teks… '+Math.round(m.progress*100)+'%',false,m.progress);
-      }});
-      workerLang=lang;
+    lock=await navigator.wakeLock?.request('screen').catch(()=>null);
+    for(const n of list){
+      if(cancelOcr||g!==gen)break;
+      // lewati halaman yang sudah punya teks
+      if(all&&(await getData(n)).sents.length)continue;
+      progressLabel=`OCR halaman ${n} dari ${doc.numPages}…`;
+      note(progressLabel,false,0);
+      const w=await getWorker(lang);
+      const p=await doc.getPage(n),base=p.getViewport({scale:1});
+      const vp=p.getViewport({scale:Math.min(3,2000/base.width)}),c=document.createElement('canvas');
+      c.width=vp.width;c.height=vp.height;
+      await p.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
+      const{data}=await w.recognize(c);
+      const items=data.words.filter(x=>x.text.trim()).map(({text,bbox:b})=>({
+        str:text,x:b.x0/c.width,y:b.y0/c.height,w:(b.x1-b.x0)/c.width,h:(b.y1-b.y0)/c.height}));
+      c.width=c.height=0;
+      store_[n]=analyse(items);done++;
+      await tx('ocr','readwrite',t=>{t.objectStore('ocr').put(items,id+':'+n)}).catch(()=>unsaved=true);
+      if(g===gen&&tp===n)await loadText(n);
     }
-    const p=await pdf.getPage(n),base=p.getViewport({scale:1});
-    const vp=p.getViewport({scale:Math.min(3,2000/base.width)}),c=document.createElement('canvas');
-    c.width=vp.width;c.height=vp.height;
-    await p.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
-    const{data}=await worker.recognize(c);
+    if(g===gen)note(unsaved?'OCR selesai, tetapi sebagian tidak tersimpan (penyimpanan penuh?). Tekan Simpan teks sebelum menutup.'
+      :`${cancelOcr?'OCR dihentikan':'OCR selesai'}: ${done} halaman dipindai.`);
+  }catch(e){if(g===gen)note('OCR gagal. Halaman yang sudah selesai tetap tersimpan. Periksa koneksi, lalu coba lagi.')}
+  finally{busy=false;$('scanAll').textContent='OCR semua';lock?.release()}
+}
+async function saveText(){
+  if(!pdf)return;
+  const g=gen,parts=[];
+  for(let n=1;n<=pdf.numPages;n++){
+    const d=await getData(n);
     if(g!==gen)return;
-    cache[n]=analyse(data.words.filter(w=>w.text.trim()).map(({text,bbox:b})=>({
-      str:text,x:b.x0/c.width,y:b.y0/c.height,w:(b.x1-b.x0)/c.width,h:(b.y1-b.y0)/c.height})));
-    busy=false;
-    if(tp===n){await loadText(n);$('panel').classList.remove('hide')}
-    note(cache[n].sents.length?'':'OCR selesai, tetapi tidak ada teks yang terbaca.');
-  }catch(e){note('OCR gagal. Periksa koneksi internet, lalu coba lagi.',true)}
-  finally{busy=false}
+    parts.push(`--- Halaman ${n} ---\n${d.text||'(belum ada teks)'}`);
+  }
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([parts.join('\n\n')],{type:'text/plain;charset=utf-8'}));
+  a.download=key.slice(4).replace(/(\.pdf)?:\d+$/i,'')+'.txt';
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
 }
 
 /* Read Aloud */
@@ -486,7 +525,9 @@ $('lang').onchange=e=>store.set('lang',e.target.value);
 $('speed').onchange=e=>store.set('speed',e.target.value);
 $('rate').onchange=e=>{store.set('rate',e.target.value);$('rv').textContent=e.target.value+'×';if(reading&&!paused)speak(idx)};
 $('voice').onchange=e=>{store.set('voice',e.target.value);if(reading&&!paused)speak(idx)};
-$('scan').onclick=$('noteBtn').onclick=ocr;
+$('scan').onclick=$('noteBtn').onclick=()=>ocr(false);
+$('scanAll').onclick=()=>ocr(true);
+$('saveTxt').onclick=saveText;
 $('play').onclick=()=>playing?stopScroll():startScroll();
 $('read').onclick=()=>{
   if(!reading)startRead(0);
